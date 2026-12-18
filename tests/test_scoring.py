@@ -44,6 +44,9 @@ def test_replays_and_celebrations_do_not_create_extra_goals():
         ],
         final=True,
     )
+    # Explicit replay observations can be ignored; unlabeled decreases cannot.
+    for i in (2, 7):
+        items[i].segment.scores[0].status = "replay"
     game = score_anchors(items)[0]
     assert len(game["transitions"]) == 9
     assert game["final"]["score"] == [4, 5]

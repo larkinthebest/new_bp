@@ -34,3 +34,68 @@ def test_dataset_references_exist_and_splits_disjoint():
         assert case["reference"]
         for r in case["relevant"]:
             assert (r["content_id"], r["index"]) in keys
+
+
+async def test_answer_evaluation_uses_production_coverage_and_actual_model(settings):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.models import Coverage, Evidence, SearchRequest
+    from evaluation.run import evaluate_answer
+    from tests.conftest import make_segment
+
+    settings.chat_provider = "gemini"
+    settings.gemini_model = "configured-gemini-model"
+    coverage = Coverage(
+        mode="whole_match",
+        scanned_segments=1,
+        included_segments=1,
+        complete=False,
+        content_ids=["one"],
+        note="Partial evidence",
+    )
+    items = [Evidence(citation=1, kind="timeline", text="Result unknown", segment=make_segment())]
+    retriever = SimpleNamespace(prepare=AsyncMock(return_value=(items, coverage)))
+    received = []
+
+    async def answer(query, history, evidence, coverage=None):
+        received.append(coverage)
+        yield "Insufficient evidence"
+
+    ai = SimpleNamespace(settings=settings, answer=answer)
+    request = SearchRequest(query="Final score?", content_ids=["one"])
+    row = await evaluate_answer(retriever, ai, request, {"reference": "Unknown"})
+    retriever.prepare.assert_awaited_once_with(request, [])
+    assert received == [coverage]
+    assert row["coverage"]["mode"] == "whole_match"
+    assert row["answer_metadata"]["provider"] == "gemini"
+    assert row["answer_metadata"]["model"] == "configured-gemini-model"
+
+
+async def test_answer_evaluation_without_evidence_does_not_call_model(settings):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from app.models import Coverage, SearchRequest
+    from evaluation.run import evaluate_answer
+
+    coverage = Coverage(
+        mode="whole_match",
+        scanned_segments=0,
+        included_segments=0,
+        complete=False,
+        content_ids=["missing"],
+        note="No evidence",
+    )
+    retriever = SimpleNamespace(prepare=AsyncMock(return_value=([], coverage)))
+    ai = SimpleNamespace(
+        settings=settings, answer=Mock(side_effect=AssertionError("No model call"))
+    )
+    request = SearchRequest(query="Final score?", content_ids=["missing"])
+    row = await evaluate_answer(retriever, ai, request, {"reference": "Unknown"})
+    ai.answer.assert_not_called()
+    assert row["response"] == (
+        "There is not enough evidence in the selected sources to answer. "
+        "Add a source or specify the match and moment."
+    )
+    assert row["retrieved_contexts"] == []

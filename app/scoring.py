@@ -4,7 +4,8 @@ import re
 from collections import Counter
 
 
-def goal_moment(transition, evidence, content_id):
+def goal_moment(transition, evidence, content_id, used=None):
+    used = used if used is not None else set()
     lower = transition["before"]["file_time"] - 12
     upper = transition["after"]["file_time"] + 2
     team = re.sub(r"\W", "", transition["team"]).upper()
@@ -18,16 +19,23 @@ def goal_moment(transition, evidence, content_id):
         and event.is_replay is not True
         and re.sub(r"\W", "", event.team or "").upper() == team
         and lower <= event.file_time <= upper
+        and (team, event.file_time) not in used
     ]
-    return min(moments) if moments else None
+    if not moments:
+        return None
+    moment = min(moments)
+    used.add((team, moment[0]))
+    return moment
 
 
 def score_anchors(evidence):
-    sports = " ".join(e.segment.sport or "" for e in evidence).lower()
-    if not any(s in sports for s in ("hockey", "soccer", "association football")):
-        return []
     results = []
     for content_id in dict.fromkeys(e.segment.content_id for e in evidence):
+        sports = " ".join(
+            e.segment.sport or "" for e in evidence if e.segment.content_id == content_id
+        ).lower()
+        if not any(s in sports for s in ("hockey", "soccer", "association football")):
+            continue
         records = []
         for item in evidence:
             if item.segment.content_id != content_id:
@@ -47,6 +55,7 @@ def score_anchors(evidence):
         first = main[0]
         team_a, team_b = first[3].team_a, first[3].team_b
         last, final, transitions, gaps = None, None, [], []
+        disputed = False
         for _, a, _, score, citation in main:
             values = (
                 (score.score_a, score.score_b) if a == first[1] else (score.score_b, score.score_a)
@@ -65,9 +74,11 @@ def score_anchors(evidence):
             elif values != tuple(last["score"]):
                 delta = [n - old for n, old in zip(values, last["score"], strict=True)]
                 if min(delta) < 0:
-                    # A replay/OCR error/correction cannot establish a new goal.
-                    continue
-                if sum(delta) == 1:
+                    # Without independent adjudication, neither an OCR correction nor an
+                    # unmarked replay proves which earlier goals remain valid.
+                    disputed = True
+                    gaps.append("Conflicting scoreboard readings: goal transitions are unverified.")
+                elif sum(delta) == 1:
                     transitions.append(
                         {"before": last, "after": current, "team": team_a if delta[0] else team_b}
                     )
@@ -78,7 +89,9 @@ def score_anchors(evidence):
                 last = current
             if score.status == "final":
                 final = current
-        if transitions:
+        if disputed:
+            transitions = []
+        if records:
             results.append(
                 {
                     "content_id": content_id,
@@ -87,6 +100,7 @@ def score_anchors(evidence):
                     "transitions": transitions,
                     "final": final,
                     "gaps": gaps,
+                    "disputed": disputed,
                 }
             )
     return results

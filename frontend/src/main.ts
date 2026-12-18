@@ -82,6 +82,10 @@ const state = {
   chatId: null as string | null,
   incognito: false,
   busy: false,
+  uploading: false,
+  loadingChat: false,
+  scopeAvailable: true,
+  matchId: null as string | null,
   messages: [] as Message[],
   sources: [] as Source[],
   contents: [] as Content[],
@@ -378,12 +382,22 @@ async function loadHistory() {
     .forEach(
       (b) =>
         (b.onclick = async () => {
-          if (state.busy) return;
+          if (state.busy || state.uploading || state.loadingChat) return;
+          state.loadingChat = true;
           try {
-            state.messages = await (
-              await api(`/chats/${b.dataset.chat}`)
-            ).json();
+            const [messages, scope] = await Promise.all([
+              api(`/chats/${b.dataset.chat}`).then(r => r.json()),
+              api(`/chats/${b.dataset.chat}/scope`).then(r => r.json()),
+            ]);
+            state.messages = messages;
             state.chatId = b.dataset.chat!;
+            state.scopeAvailable = scope.available === true;
+            state.matchId = scope.match_id ?? null;
+            state.allSources = state.scopeAvailable && scope.all_sources === true;
+            state.selected = new Set(state.scopeAvailable ? scope.content_ids : []);
+            saveScope();
+            updateScope();
+            if (!state.scopeAvailable) toast("This older chat has no saved source selection. Start a new analysis and choose sources.");
             state.incognito = false;
             updatePrivacy();
             showView("chat");
@@ -394,6 +408,8 @@ async function loadHistory() {
             );
           } catch (e) {
             toast((e as Error).message);
+          } finally {
+            state.loadingChat = false;
           }
         }),
     );
@@ -402,7 +418,7 @@ async function loadHistory() {
     .forEach(
       (b) =>
         (b.onclick = async () => {
-          if (state.busy) return;
+          if (state.busy || state.uploading || state.loadingChat) return;
           try {
             await api(`/chats/${b.dataset.delete}`, { method: "DELETE" });
             if (state.chatId === b.dataset.delete) newChat();
@@ -421,10 +437,10 @@ async function loadContents() {
     try { saved = JSON.parse(localStorage.getItem("touchline-sources") || "{}") || {}; } catch { /* Use latest upload. */ }
     state.allSources = saved.all === true;
     const ids = Array.isArray(saved.ids) ? saved.ids.filter(id => state.contents.some(c => c.id === id)) : [];
-    state.selected = new Set(state.allSources ? [] : ids.length ? ids : state.contents.slice(0, 1).map(c => c.id));
+    state.selected = new Set(state.allSources ? [] : Array.isArray(saved.ids) ? ids : state.contents.slice(0, 1).map(c => c.id));
     state.scopeInitialized = true;
   }
-  state.selected = new Set([...state.selected].filter(id => state.contents.some(c => c.id === id)));
+  if (!state.chatId) state.selected = new Set([...state.selected].filter(id => state.contents.some(c => c.id === id)));
   updateScope();
   $("#content-count").textContent = String(state.contents.length);
   $("#library-list").innerHTML = state.contents.length
@@ -442,7 +458,7 @@ async function loadContents() {
     .forEach(
       (el) =>
         (el.onchange = () => {
-          if (state.busy) { el.checked = state.selected.has(el.dataset.select!); return; }
+          if (state.busy || state.uploading || state.loadingChat) { el.checked = state.selected.has(el.dataset.select!); return; }
           state.allSources = false;
           el.checked
             ? state.selected.add(el.dataset.select!)
@@ -486,9 +502,13 @@ function saveScope() {
   try { localStorage.setItem("touchline-sources", JSON.stringify({ids:[...state.selected], all:state.allSources})); } catch { /* Session-only selection. */ }
 }
 function updateScope() {
+  document.querySelectorAll<HTMLInputElement>("[data-select]").forEach(input => {
+    input.checked = state.selected.has(input.dataset.select!);
+  });
   $("#scope").innerHTML = `${icon("layers")} ${state.allSources ? "All ready sources" : state.selected.size ? `Selected sources: ${state.selected.size}` : "Select a source"}`;
   const selected = state.contents.filter(c => state.selected.has(c.id));
-  const names = selected.map(c => `${c.name}${c.status !== "ready" ? " (not ready)" : ""}`).join(", ");
+  const missing = [...state.selected].filter(id => !state.contents.some(c => c.id === id));
+  const names = [...selected.map(c => `${c.name}${c.status !== "ready" ? " (not ready)" : ""}`), ...missing.map(() => "Deleted source — start a new analysis")].join(", ");
   $("#scope-name").textContent = names;
   $("#scope-name").title = names;
   $("#all-sources").setAttribute("aria-pressed", String(state.allSources));
@@ -496,7 +516,7 @@ function updateScope() {
   refreshIcons();
 }
 $("#all-sources").onclick = () => {
-  if (state.busy) return;
+  if (state.busy || state.uploading || state.loadingChat) return;
   state.allSources = !state.allSources;
   state.selected.clear();
   saveScope();
@@ -513,8 +533,10 @@ function updatePrivacy() {
     : "Answers use your sources. Always review the analyst’s conclusions.";
 }
 function newChat() {
-  if (state.busy) return;
+  if (state.busy || state.uploading || state.loadingChat) return;
   state.chatId = null;
+  state.scopeAvailable = true;
+  state.matchId = null;
   state.messages = [];
   renderMessages();
   renderSources([]);
@@ -539,12 +561,15 @@ document.addEventListener("keydown", (event) => {
   }
 });
 $("#incognito").onclick = () => {
-  if (state.busy) return;
+  if (state.busy || state.uploading || state.loadingChat) return;
   state.incognito = !state.incognito;
   newChat();
   updatePrivacy();
 };
-$("#upload").onclick = () => $<HTMLDialogElement>("#upload-modal").showModal();
+$("#upload").onclick = () => {
+  if (state.busy || state.loadingChat) { toast("Wait for the response to finish or stop it before uploading."); return; }
+  $<HTMLDialogElement>("#upload-modal").showModal();
+};
 $("#access-button").onclick = () =>
   $<HTMLDialogElement>("#access-modal").showModal();
 document
@@ -608,6 +633,8 @@ $("#composer").addEventListener("submit", async (e) => {
     state.controller?.abort();
     return;
   }
+  if (state.uploading || state.loadingChat) { toast("Wait for the current upload or conversation to load."); return; }
+  if (!state.scopeAvailable) { toast("Start a new analysis and choose sources for this older conversation."); return; }
   const input = $<HTMLTextAreaElement>("#query");
   const query = input.value.trim();
   if (!query) return;
@@ -648,6 +675,7 @@ $("#composer").addEventListener("submit", async (e) => {
         history,
         content_ids: [...state.selected],
         all_sources: state.allSources,
+        match_id: state.matchId,
       }),
     });
     const reader = response.body!.getReader();
@@ -665,7 +693,16 @@ $("#composer").addEventListener("submit", async (e) => {
         const raw = block.match(/^data: (.+)$/m)?.[1];
         if (!raw) continue;
         const data = JSON.parse(raw);
-        if (kind === "chat" && !state.incognito) state.chatId = data.id;
+        if (kind === "chat") {
+          if (!state.incognito) state.chatId = data.id;
+          if (data.scope) {
+            state.selected = new Set(data.scope.content_ids);
+            state.allSources = data.scope.all_sources === true;
+            state.matchId = data.scope.match_id ?? null;
+            saveScope();
+            updateScope();
+          }
+        }
         if (kind === "status") $("#scope").textContent = data.text;
         if (kind === "coverage") {
           answer.coverage = data;
@@ -706,6 +743,7 @@ $("#composer").addEventListener("submit", async (e) => {
 });
 $("#upload-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (state.busy || state.loadingChat || state.uploading) { toast("Wait for the current operation to finish before uploading."); return; }
   const file = $<HTMLInputElement>("#file").files?.[0];
   if (!file) return;
   const val = (id: string) => $<HTMLInputElement>(id).value.trim();
@@ -729,6 +767,7 @@ $("#upload-form").addEventListener("submit", async (e) => {
     }),
   );
   const button = $<HTMLButtonElement>("#upload-submit");
+  state.uploading = true;
   button.disabled = true;
   button.textContent = "Uploading…";
   $("#upload-error").textContent = "";
@@ -738,6 +777,7 @@ $("#upload-form").addEventListener("submit", async (e) => {
     state.selected = new Set([uploaded.id]);
     state.scopeInitialized = true;
     saveScope();
+    state.uploading = false;
     newChat();
     $<HTMLDialogElement>("#upload-modal").close();
     $<HTMLFormElement>("#upload-form").reset();
@@ -747,6 +787,7 @@ $("#upload-form").addEventListener("submit", async (e) => {
   } catch (e) {
     $("#upload-error").textContent = (e as Error).message;
   } finally {
+    state.uploading = false;
     button.disabled = false;
     button.textContent = "Upload and process";
   }

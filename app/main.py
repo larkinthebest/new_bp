@@ -20,7 +20,8 @@ from app.errors import chat_error_message
 from app.index import Index, Retriever
 from app.ingestion import SUPPORTED, Ingestor
 from app.models import ChatRequest, Metadata, SearchRequest
-from app.storage import Storage
+from app.storage import ChatDeletedError, ScopeUnavailableError, Storage, normalize_scope
+from app.upload_limits import UploadBodyLimitMiddleware
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +53,7 @@ def create_app(settings=None):
             await index.close()
 
     app = FastAPI(title="Touchline", lifespan=lifespan)
+    app.add_middleware(UploadBodyLimitMiddleware, settings=settings)
 
     @app.middleware("http")
     async def access(request: Request, call_next):
@@ -223,17 +225,30 @@ def create_app(settings=None):
     @app.get("/api/chats")
     async def chats():
         return await app.state.storage.run(
-            "SELECT * FROM chats ORDER BY created_at DESC", fetch=True
+            "SELECT id,title,created_at FROM chats ORDER BY created_at DESC", fetch=True
         )
 
     @app.get("/api/chats/{chat_id}")
     async def chat(chat_id: UUID):
-        return await app.state.storage.messages(str(chat_id))
+        snapshot = await app.state.storage.chat_snapshot(str(chat_id))
+        if snapshot is None:
+            raise HTTPException(404, "Chat not found")
+        return snapshot["messages"]
+
+    @app.get("/api/chats/{chat_id}/scope")
+    async def chat_scope(chat_id: UUID):
+        snapshot = await app.state.storage.chat_snapshot(str(chat_id))
+        if snapshot is None:
+            raise HTTPException(404, "Chat not found")
+        return {
+            **(snapshot["scope"] or {"content_ids": [], "all_sources": False, "match_id": None}),
+            "available": snapshot["available"],
+            "usable": snapshot["usable"],
+        }
 
     @app.delete("/api/chats/{chat_id}", status_code=204)
     async def delete_chat(chat_id: UUID):
-        await app.state.storage.run("DELETE FROM messages WHERE chat_id=?", (str(chat_id),))
-        await app.state.storage.run("DELETE FROM chats WHERE id=?", (str(chat_id),))
+        await app.state.storage.delete_chat(str(chat_id))
 
     @app.post("/api/chat")
     async def stream_chat(body: ChatRequest):
@@ -248,6 +263,57 @@ def create_app(settings=None):
             raise HTTPException(422, "Enter a question")
         if body.all_sources and body.content_ids:
             raise HTTPException(422, "Choose selected sources or all sources, not both")
+        history = [t.model_dump() for t in body.history]
+        chat_id = body.chat_id if not body.incognito else None
+        saved_scope = None
+        if chat_id:
+            snapshot = await app.state.storage.chat_snapshot(chat_id)
+            if snapshot is None:
+                raise HTTPException(404, "Chat not found")
+            saved_scope = snapshot["scope"]
+            if saved_scope is None:
+                raise HTTPException(
+                    409, "This older chat has no saved source scope. Start a new analysis."
+                )
+            if not body.model_fields_set.intersection({"content_ids", "all_sources"}):
+                body.content_ids = saved_scope["content_ids"]
+                body.all_sources = saved_scope["all_sources"]
+            elif not body.content_ids and not body.all_sources:
+                raise HTTPException(
+                    409, "The sources for this chat cannot be changed. Start a new analysis."
+                )
+            if "match_id" not in body.model_fields_set:
+                body.match_id = saved_scope["match_id"]
+            try:
+                requested_scope = normalize_scope(
+                    {
+                        "content_ids": body.content_ids,
+                        "all_sources": body.all_sources,
+                        "match_id": body.match_id,
+                    }
+                )
+            except ValueError as exc:
+                raise HTTPException(409, "The source scope is invalid. Start a new analysis.") from exc
+            if requested_scope != saved_scope:
+                raise HTTPException(
+                    409, "The sources for this chat cannot be changed. Start a new analysis."
+                )
+            history = [
+                {"role": m["role"], "content": m["content"]} for m in snapshot["messages"][-12:]
+            ]
+        elif body.all_sources:
+            ready = await app.state.storage.run(
+                "SELECT id FROM contents WHERE status='ready' LIMIT 31", fetch=True
+            )
+            if len(ready) > 30:
+                raise HTTPException(422, "Choose up to 30 sources for one analysis.")
+            if not ready:
+                raise HTTPException(
+                    422, "Upload and select a ready source before asking a question."
+                )
+            # All sources is a creation-time snapshot, never a moving conversation filter.
+            body.content_ids = [r["id"] for r in ready]
+            body.all_sources = False
         if body.content_ids:
             for content_id in body.content_ids:
                 source = await app.state.storage.content(content_id)
@@ -274,29 +340,28 @@ def create_app(settings=None):
                 body.content_ids = [latest[0]["id"]]
             else:
                 raise HTTPException(422, "Upload and select a source before asking a question.")
-        chat_id = None
-        history = [t.model_dump() for t in body.history]
-        if not body.incognito:
-            chat_id = body.chat_id
-            if chat_id:
-                exists = await app.state.storage.run(
-                    "SELECT id FROM chats WHERE id=?", (chat_id,), True
-                )
-                if not exists:
-                    raise HTTPException(404, "Chat not found")
-                history = [
-                    {"role": m["role"], "content": m["content"]}
-                    for m in (await app.state.storage.messages(chat_id))[-12:]
-                ]
-            else:
-                chat_id = await app.state.storage.create_chat(body.query)
+        scope = normalize_scope(
+            {
+                "content_ids": body.content_ids,
+                "all_sources": body.all_sources,
+                "match_id": body.match_id,
+            }
+        )
+        body.content_ids = scope["content_ids"]
+        if not body.incognito and not chat_id:
+            try:
+                chat_id = await app.state.storage.create_chat(body.query, scope=scope)
+            except ScopeUnavailableError as exc:
+                raise HTTPException(
+                    409, "A selected source is no longer ready. Start a new analysis."
+                ) from exc
 
         def event(kind, data):
             return f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
         async def generate():
             started = time.monotonic()
-            yield event("chat", {"id": chat_id})
+            yield event("chat", {"id": chat_id, "scope": scope})
             yield event("status", {"text": "Finding relevant moments and checking the context…"})
             try:
                 async with app.state.chat_gate, asyncio.timeout(300):
@@ -321,6 +386,13 @@ def create_app(settings=None):
                     yield event("done", {"seconds": round(time.monotonic() - started, 2)})
             except asyncio.CancelledError:
                 raise
+            except ChatDeletedError:
+                yield event(
+                    "error",
+                    {
+                        "message": "This chat was deleted while the answer was being prepared. Start a new analysis."
+                    },
+                )
             except Exception as exc:
                 log.error("chat_failed type=%s", type(exc).__name__)
                 yield event(

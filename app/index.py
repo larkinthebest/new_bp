@@ -143,22 +143,64 @@ class Index:
         )
 
     async def timeline(self, content_ids=None, match_id=None, limit=1200):
-        segments, offset = [], None
-        while len(segments) <= limit:
-            records, offset = await self.client.scroll(
+        if limit < 1:
+            raise ValueError("Timeline limit must be positive")
+        ids = list(dict.fromkeys(content_ids or []))
+        if not ids:
+            # Discover file identities with bounded filtered reads, not UUID sampling.
+            for _ in range(31):
+                filters = self.filters(match_id=match_id)
+                if ids:
+                    filters.must_not = [
+                        qm.FieldCondition(key="content_id", match=qm.MatchAny(any=ids))
+                    ]
+                records, _ = await self.client.scroll(
+                    self.name,
+                    scroll_filter=filters,
+                    limit=1,
+                    with_payload=["content_id"],
+                    with_vectors=False,
+                )
+                if not records:
+                    break
+                ids.append(records[0].payload["content_id"])
+        if len(ids) > 30:
+            raise ValueError("Select at most 30 files for a whole-match review")
+        segments, complete = [], True
+        for position, content_id in enumerate(ids):
+            budget = limit // len(ids) + (position < limit % len(ids))
+            if not budget:
+                complete = False
+                continue
+            filters = self.filters([content_id], match_id)
+            # segment_index is indexed numerically at initialization. Ordered scroll
+            # is supported by the installed local and remote Qdrant client API.
+            head, _ = await self.client.scroll(
                 self.name,
-                scroll_filter=self.filters(content_ids, match_id),
-                limit=min(100, limit + 1 - len(segments)),
-                offset=offset,
+                scroll_filter=filters,
+                limit=budget + 1,
+                order_by=qm.OrderBy(key="segment_index", direction=qm.Direction.ASC),
                 with_payload=True,
                 with_vectors=False,
             )
-            segments.extend(Segment.model_validate(p.payload) for p in records)
-            if offset is None:
-                break
-        complete = offset is None and len(segments) <= limit
+            if not head:
+                complete = False
+            if len(head) <= budget:
+                chosen = head
+            else:
+                complete = False
+                tail, _ = await self.client.scroll(
+                    self.name,
+                    scroll_filter=filters,
+                    limit=min(10, max(1, budget // 2)),
+                    order_by=qm.OrderBy(key="segment_index", direction=qm.Direction.DESC),
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                chosen = list({p.id: p for p in tail + head}.values())[:budget]
+            segments.extend(Segment.model_validate(p.payload) for p in chosen)
         segments.sort(key=lambda s: (s.content_id, s.segment_index))
-        return segments[:limit], complete
+        return segments, complete
 
     async def get(self, segment_id):
         records = await self.client.retrieve(self.name, ids=[segment_id], with_payload=True)
@@ -214,19 +256,25 @@ class Retriever:
             request.content_ids, request.match_id, self.settings.timeline_max_segments
         )
         # Reserve each file's ending before spending the context budget on earlier scenes.
+        last_indices = {}
+        for segment in segments:
+            last_indices[segment.content_id] = max(
+                last_indices.get(segment.content_id, -1), segment.segment_index
+            )
         endings = {
-            s.segment_id
-            for s in segments
-            if s.segment_index
-            >= max(x.segment_index for x in segments if x.content_id == s.content_id) - 9
+            s.segment_id for s in segments if s.segment_index >= last_indices[s.content_id] - 9
         }
         priority = sorted(
             segments,
             key=lambda s: (
                 s.segment_id not in endings,
                 not any(e.event_type in ("goal", "game_end") for e in s.events),
+                (
+                    last_indices[s.content_id] - s.segment_index
+                    if s.segment_id in endings
+                    else s.segment_index
+                ),
                 s.content_id,
-                -s.segment_index if s.segment_id in endings else s.segment_index,
             ),
         )
         included, remaining = [], self.settings.timeline_context_tokens
@@ -256,7 +304,7 @@ class Retriever:
             scanned_segments=len(segments),
             included_segments=len(included),
             complete=complete,
-            content_ids=list(dict.fromkeys(s.content_id for s in segments)),
+            content_ids=list(dict.fromkeys(request.content_ids + [s.content_id for s in segments])),
             note=note,
         )
 

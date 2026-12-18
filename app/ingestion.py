@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 from docx import Document
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from pypdf import PdfReader
 
 from app.errors import IngestionError, ingestion_error_message
@@ -21,6 +23,70 @@ DOCUMENTS = {".txt", ".md", ".pdf", ".docx", ".html", ".htm", ".csv", ".json", "
 VIDEO = {".mp4", ".mov", ".mkv", ".webm"}
 AUDIO = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
 SUPPORTED = DOCUMENTS | VIDEO | AUDIO
+
+
+class SpeechCheckpoint(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+    start: float = Field(ge=0)
+    end: float = Field(ge=0)
+    text: str
+
+    @model_validator(mode="after")
+    def ordered_times(self):
+        if self.end < self.start:
+            raise ValueError("Speech interval is reversed")
+        return self
+
+
+def validate_speech_checkpoint(value):
+    return [s.model_dump() for s in TypeAdapter(list[SpeechCheckpoint]).validate_python(value)]
+
+
+def validate_vision_checkpoint(value):
+    if not isinstance(value, dict) or set(value) != {"observation", "frame_times"}:
+        raise ValueError("Invalid vision checkpoint")
+    observation = VideoObservation.model_validate(value["observation"], strict=True)
+    frame_times = value["frame_times"]
+    if (
+        not isinstance(frame_times, list)
+        or not frame_times
+        or any(type(t) not in (int, float) or not math.isfinite(t) or t < 0 for t in frame_times)
+        or frame_times != sorted(frame_times)
+        or any(not math.isfinite(s.file_time) for s in observation.scores)
+        or any(not math.isfinite(e.file_time) for e in observation.events)
+    ):
+        raise ValueError("Invalid checkpoint timestamps")
+    return observation, frame_times
+
+
+def read_checkpoint(path, validate):
+    try:
+        return validate(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        # Missing, partial and incompatible cache entries all behave as cache misses.
+        return None
+
+
+def write_checkpoint(path, value):
+    """Replace only after the complete JSON has reached disk; preserve the old cache on failure."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as output:
+            temporary = Path(output.name)
+            json.dump(value, output, ensure_ascii=False, allow_nan=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def read_document(path: Path) -> list[tuple[int, str]]:
@@ -320,13 +386,16 @@ class Ingestor:
                 # Ten minutes of mono 16kHz PCM stays below Whisper's 25MB input limit.
                 for offset in range(0, math.ceil(duration), 600):
                     cache_path = cache / f"speech-{offset}.json"
-                    if cache_path.exists():
-                        results.extend(json.loads(cache_path.read_text(encoding="utf-8")))
+                    cached = await asyncio.to_thread(
+                        read_checkpoint, cache_path, validate_speech_checkpoint
+                    )
+                    if cached is not None:
+                        results.extend(cached)
                         continue
                     target = root / f"asr-{offset}.wav"
                     await extract_audio(offset, min(offset + 600, duration), target)
-                    block = await self.ai.transcribe(target, offset)
-                    cache_path.write_text(json.dumps(block, ensure_ascii=False), encoding="utf-8")
+                    block = validate_speech_checkpoint(await self.ai.transcribe(target, offset))
+                    await asyncio.to_thread(write_checkpoint, cache_path, block)
                     results.extend(block)
                     target.unlink(missing_ok=True)
                 return results
@@ -337,10 +406,13 @@ class Ingestor:
                 analysis_end = min(duration, end + self.settings.frame_overlap_seconds)
                 frame_times = []
                 observation = None
-                if is_video and cache_path.exists():
-                    cached = json.loads(cache_path.read_text(encoding="utf-8"))
-                    observation = VideoObservation.model_validate(cached["observation"])
-                    frame_times = cached["frame_times"]
+                cached = (
+                    await asyncio.to_thread(read_checkpoint, cache_path, validate_vision_checkpoint)
+                    if is_video
+                    else None
+                )
+                if cached is not None:
+                    observation, frame_times = cached
                 elif is_video:
                     async with self.media_gate:
                         frames = await extract_frames(
@@ -348,13 +420,12 @@ class Ingestor:
                         )
                     frame_times = [t for t, _ in frames]
                     observation = await self.ai.vision(frames, metadata.model_dump())
-                    cache_path.write_text(
-                        json.dumps(
-                            {"observation": observation.model_dump(), "frame_times": frame_times},
-                            ensure_ascii=False,
-                        ),
-                        encoding="utf-8",
-                    )
+                    checkpoint = {
+                        "observation": observation.model_dump(),
+                        "frame_times": frame_times,
+                    }
+                    validate_vision_checkpoint(checkpoint)
+                    await asyncio.to_thread(write_checkpoint, cache_path, checkpoint)
                     for _, target in frames:
                         target.unlink(missing_ok=True)
                 audio = ""

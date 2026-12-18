@@ -48,7 +48,12 @@ async def run(split="test"):
         retriever = Retriever(settings, ai, index)
         results, answer_rows = [], []
         for case in cases:
-            request = SearchRequest(query=case["question"], top_k=5)
+            request = SearchRequest(
+                query=case["question"],
+                content_ids=case.get("content_ids", []),
+                match_id=case.get("match_id"),
+                top_k=5,
+            )
             plan = await ai.plan(request.query, [])
             truth = {
                 segment_id(item["content_id"], item["index"]): item["grade"]
@@ -69,19 +74,8 @@ async def run(split="test"):
                         ),
                     }
                 )
-                if mode == "reranked":
-                    evidence = await retriever.context(hits, plan.neighbor_seconds)
-                    answer = "".join(
-                        [token async for token in ai.answer(request.query, [], evidence)]
-                    )
-                    answer_rows.append(
-                        {
-                            "user_input": request.query,
-                            "response": answer,
-                            "retrieved_contexts": [e.text for e in evidence],
-                            "reference": case["reference"],
-                        }
-                    )
+            # Answer evaluation follows the production path independently of retrieval rankings.
+            answer_rows.append(await evaluate_answer(retriever, ai, request, case))
         summaries = {}
         for mode in ["dense", "sparse", "hybrid", "reranked"]:
             rows = [r for r in results if r["mode"] == mode]
@@ -97,7 +91,9 @@ async def run(split="test"):
             "index_version": settings.index_version,
             "prompt_version": PROMPT_VERSION,
             "planner": settings.planner_model,
-            "analyst": settings.chat_model,
+            "analyst": settings.answer_model,
+            "answer_provider": settings.chat_provider,
+            "answer_settings": answer_metadata(settings),
             "summary": summaries,
             "rows": results,
         }
@@ -112,6 +108,38 @@ async def run(split="test"):
     finally:
         await ai.close()
         await index.close()
+
+
+def answer_metadata(settings):
+    return {
+        "provider": settings.chat_provider,
+        "model": settings.answer_model,
+        "prompt_version": PROMPT_VERSION,
+        "index_version": settings.index_version,
+        "timeline_max_segments": settings.timeline_max_segments,
+        "timeline_context_tokens": settings.timeline_context_tokens,
+        "context_tokens": settings.context_tokens,
+    }
+
+
+async def evaluate_answer(retriever, ai, request, case):
+    start = time.monotonic()
+    evidence, coverage = await retriever.prepare(request, [])
+    if not evidence:
+        answer = "There is not enough evidence in the selected sources to answer. Add a source or specify the match and moment."
+    else:
+        answer = "".join(
+            [token async for token in ai.answer(request.query, [], evidence, coverage=coverage)]
+        )
+    return {
+        "user_input": request.query,
+        "response": answer,
+        "retrieved_contexts": [e.text for e in evidence],
+        "reference": case["reference"],
+        "coverage": coverage.model_dump(),
+        "answer_metadata": answer_metadata(ai.settings),
+        "seconds": time.monotonic() - start,
+    }
 
 
 def ragas_evaluate(rows):
@@ -141,7 +169,17 @@ def ragas_evaluate(rows):
         OpenAIEmbeddings(model=settings.embedding_model, api_key=settings.openai_api_key)
     )
     result = evaluate(
-        EvaluationDataset(samples=[SingleTurnSample(**r) for r in rows]),
+        EvaluationDataset(
+            samples=[
+                SingleTurnSample(
+                    **{
+                        k: r[k]
+                        for k in ("user_input", "response", "retrieved_contexts", "reference")
+                    }
+                )
+                for r in rows
+            ]
+        ),
         metrics=[
             Faithfulness(),
             ResponseRelevancy(),
