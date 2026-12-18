@@ -293,7 +293,9 @@ def create_app(settings=None):
                     }
                 )
             except ValueError as exc:
-                raise HTTPException(409, "The source scope is invalid. Start a new analysis.") from exc
+                raise HTTPException(
+                    409, "The source scope is invalid. Start a new analysis."
+                ) from exc
             if requested_scope != saved_scope:
                 raise HTTPException(
                     409, "The sources for this chat cannot be changed. Start a new analysis."
